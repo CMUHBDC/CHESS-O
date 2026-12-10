@@ -15,11 +15,12 @@
 #   event: participants who died during follow-up without experiencing a
 #   fracture were censored at the time of death.
 #
-#   For each follow-up window, four nested Cox models were fitted:
-#     - Crude:   exposure only
-#     - Model 1: + Age, Sex
-#     - Model 2: + Age, Sex, Cancer, RA, COPD
-#     - Model 3: + Age, Sex, Cancer, RA, COPD, Steroid use
+#   For each follow-up window, five Cox models were fitted:
+#     - Crude:        exposure only
+#     - Model 1:      + Age, Sex
+#     - Model 2:      + Age, Sex, Cancer, RA, COPD
+#     - Model 3:      + Age, Sex, Cancer, RA, COPD, Steroid use
+#     - Model 4 (MI): Model 3 + BMI, with missing BMI multiply imputed
 #
 #   Fracture incidence rates (per 1,000 person-years) were also calculated
 #   for each follow-up window.
@@ -38,6 +39,21 @@
 #        Continuous exposure: average CIF difference if every participant's
 #        bmd_score were 0.1 unit lower than observed.
 #     4. 95% CIs: nonparametric percentile bootstrap.
+#
+#   Multiple imputation of BMI (Model 4; Section 6):
+#     - Only BMI is imputed: multivariate imputation by chained equations
+#       (mice), predictive mean matching, 20 iterations.
+#     - Number of imputations: at least the percentage of incomplete cases,
+#       rounded up to a multiple of 10 (minimum 20) -> 50 imputations.
+#     - Imputation model: CHESS-O estimates (osteoporosis status and BMD),
+#       fracture and death indicators with their Nelson-Aalen cumulative
+#       hazards, Model 3 covariates, diabetes, hypertension, hormone
+#       replacement therapy, index year, and missingness indicators for
+#       smoking, drinking, and eGFR. Smoking, drinking, and eGFR were not
+#       imputed; their missingness indicators were implemented as categorical
+#       variables with missing values coded as a separate category.
+#     - Model 4 is fitted in each imputed dataset and pooled using Rubin's
+#       rules (mice::pool).
 #
 # Data availability:
 #   Individual-level data are not included because of institutional
@@ -63,16 +79,25 @@
 #   - FT_Fracture / Fracture:         Overall follow-up time / event indicator
 #   - Death_competing:   1 = died during overall follow-up without a prior
 #                        fracture (time of death = FT_Fracture), 0 = otherwise
-#                        (used only for the absolute risk analysis)
+#                        (used for the absolute risk analysis and the
+#                        imputation model)
+#   - BMI:               Body mass index within +/-1 year of the index 
+#                        radiograph; NA if unavailable (Model 4)
+#   - Index_year:        Calendar year of the index radiograph
+#   - Auxiliary variables for the imputation model (AUX_VARS): Diabetes,
+#                        Hypertension, HRT (hormone replacement therapy),
+#                        Smoking, Drinking, eGFR (may contain NA)
 #
 # Note: format_values() rounds and formats numeric values for table display
-#       with precision that scales with magnitude.
+#       with precision that scales with magnitude. format_hr_ci() combines an
+#       estimate and its 95% CI as "estimate (lower, upper)" using
+#       format_values(). 
 #
 #===============================================================================
 
 
 #-------------------------------------------------------------------------------
-# 1. Environment and packages
+# 1. Environment, packages, and settings
 #-------------------------------------------------------------------------------
 library(survival)
 library(dplyr)
@@ -80,17 +105,37 @@ library(tidyr)
 library(purrr)
 library(prodlim)         # Hist() for competing-risk outcomes
 library(riskRegression)  # CSC(), predictRisk()
+library(mice)            # multiple imputation of BMI (Model 4)
+
+# Covariates
+COVARS_MODEL3 <- c("Age", "Sex", "Cancer", "RA", "COPD", "Steroid")
+COVARS_MODEL4 <- c(COVARS_MODEL3, "BMI")
 
 # Absolute risk analysis settings
-COVARS_MODEL3 <- c("Age", "Sex", "Cancer", "RA", "COPD", "Steroid")
 ARI_PER       <- 1000   # absolute risks expressed per 1,000 persons
 B_BOOT        <- 1000   # number of bootstrap replicates
 SEED          <- 123    # replicate b uses seed SEED + b (reproducible in parallel)
 N_CORES       <- 1      # > 1 runs the bootstrap in parallel
 
+# Multiple imputation settings (Model 4)
+AUX_VARS      <- c("Diabetes", "Hypertension", "HRT", "Smoking", "Drinking", "eGFR")
+EGFR_CUTS     <- c(-Inf, 30, 60, 90, Inf)   # eGFR groups, left-closed
+MI_M_MIN      <- 20L    # minimum number of imputations
+MI_MAXIT      <- 20L    # iterations per imputation
+MI_DONORS     <- 5L     # predictive mean matching donors
+MI_SEED       <- 20261127L
+
+# Follow-up windows used throughout
+FRACTURE_WINDOWS <- list(
+  "1-year"  = list(time = "FT_Fracture_1yr", event = "Fracture_1yr"),
+  "2-year"  = list(time = "FT_Fracture_2yr", event = "Fracture_2yr"),
+  "5-year"  = list(time = "FT_Fracture_5yr", event = "Fracture_5yr"),
+  "Overall" = list(time = "FT_Fracture",     event = "Fracture")
+)
+
 
 #-------------------------------------------------------------------------------
-# 2. Function: fit nested Cox proportional hazards models
+# 2. Function: fit nested Cox proportional hazards models (Crude, Models 1-3)
 #-------------------------------------------------------------------------------
 create_cox_models_fracture <- function(data, time_var, event_var, exposure_var = "Osteoporosis") {
 
@@ -158,18 +203,13 @@ extract_cox_results_fracture <- function(models) {
     target_coef   <- grep(exposure_var, coef_names, value = TRUE)[1]
 
     if(length(target_coef) > 0 && !is.na(target_coef) && target_coef %in% coef_names) {
-      hr       <- summary_model$coefficients[target_coef, "exp(coef)"]
-      ci_lower <- summary_model$conf.int[target_coef, "lower .95"]
-      ci_upper <- summary_model$conf.int[target_coef, "upper .95"]
-      p_value  <- summary_model$coefficients[target_coef, "Pr(>|z|)"]
-
       results_list[[model_name]] <- data.frame(
         model    = model_name,
         exposure = exposure_var,
-        hr       = hr,
-        ci_lower = ci_lower,
-        ci_upper = ci_upper,
-        p_value  = p_value,
+        hr       = summary_model$coefficients[target_coef, "exp(coef)"],
+        ci_lower = summary_model$conf.int[target_coef, "lower .95"],
+        ci_upper = summary_model$conf.int[target_coef, "upper .95"],
+        p_value  = summary_model$coefficients[target_coef, "Pr(>|z|)"],
         n        = model$n,
         n_events = model$nevent,
         stringsAsFactors = FALSE
@@ -179,11 +219,9 @@ extract_cox_results_fracture <- function(models) {
 
   if(length(results_list) > 0) {
     combined_results <- do.call(rbind, results_list)
-    combined_results$hr_ci <- paste0(
-      format_values(combined_results$hr), " (",
-      format_values(combined_results$ci_lower), ", ",
-      format_values(combined_results$ci_upper), ")"
-    )
+    combined_results$hr_ci <- format_hr_ci(combined_results$hr,
+                                           combined_results$ci_lower,
+                                           combined_results$ci_upper)
     return(combined_results)
   }
   return(data.frame())
@@ -225,23 +263,16 @@ calculate_fracture_incidence_continuous <- function(data, time_var, event_var) {
 
 
 #-------------------------------------------------------------------------------
-# 5. Main analysis wrapper: loop over follow-up windows
+# 5. Main analysis wrapper: loop over follow-up windows (Crude, Models 1-3)
 #-------------------------------------------------------------------------------
 run_fracture_analysis_comprehensive <- function(data, exposure_var = "Osteoporosis", continuous = FALSE) {
-
-  fracture_outcomes <- list(
-    "1-year"  = list(time = "FT_Fracture_1yr", event = "Fracture_1yr"),
-    "2-year"  = list(time = "FT_Fracture_2yr", event = "Fracture_2yr"),
-    "5-year"  = list(time = "FT_Fracture_5yr", event = "Fracture_5yr"),
-    "Overall" = list(time = "FT_Fracture",    event = "Fracture")
-  )
 
   all_results   <- list()
   all_incidence <- list()
 
-  for(outcome_name in names(fracture_outcomes)) {
-    time_var  <- fracture_outcomes[[outcome_name]]$time
-    event_var <- fracture_outcomes[[outcome_name]]$event
+  for(outcome_name in names(FRACTURE_WINDOWS)) {
+    time_var  <- FRACTURE_WINDOWS[[outcome_name]]$time
+    event_var <- FRACTURE_WINDOWS[[outcome_name]]$event
 
     if (!all(c(time_var, event_var) %in% names(data))) {
       next
@@ -275,7 +306,98 @@ run_fracture_analysis_comprehensive <- function(data, exposure_var = "Osteoporos
 
 
 #-------------------------------------------------------------------------------
-# 6. Functions: absolute risk increase (ARI) 
+# 6. Model 4 (MI): multiple imputation of BMI and pooled Cox models
+#-------------------------------------------------------------------------------
+
+to_missing_category <- function(x) {
+  if (is.numeric(x) && length(unique(na.omit(x))) > 2) x <- cut(x, EGFR_CUTS, right = FALSE)
+  x <- as.character(x)
+  x[is.na(x)] <- "(missing)"
+  factor(x, levels = c(sort(setdiff(unique(x), "(missing)")), "(missing)"))
+}
+
+prepare_mi_data <- function(data) {
+
+  d <- data %>%
+    mutate(Osteoporosis_num = as.numeric(Osteoporosis == levels(factor(Osteoporosis))[2]),
+           Death_any        = as.integer(Death_competing))
+  d$H_Fracture <- nelsonaalen(d, FT_Fracture, Fracture)
+  d$H_Death    <- nelsonaalen(d, FT_Fracture, Death_any)
+
+  exposures          <- c("Osteoporosis_num", "bmd_score_neg_01")
+  outcome_predictors <- c("Fracture", "Fracture_1yr", "Fracture_2yr", "Fracture_5yr",
+                          "H_Fracture", "Death_any", "H_Death")
+  analysis_times     <- vapply(FRACTURE_WINDOWS, `[[`, character(1), "time")
+
+  # Variables in the analysis model must be complete
+  must_be_observed <- c(exposures, COVARS_MODEL3, analysis_times, outcome_predictors)
+  if (anyNA(d[must_be_observed])) stop("Variables in the analysis model have missing values")
+
+  # Auxiliary variables: complete -> as observed; incomplete -> missing category
+  aux <- intersect(AUX_VARS, names(d))
+  aux <- aux[vapply(aux, function(v) length(unique(na.omit(d[[v]]))) > 1, logical(1))]
+  aux_complete   <- aux[!vapply(aux, function(v) anyNA(d[[v]]), logical(1))]
+  aux_incomplete <- setdiff(aux, aux_complete)
+  mc_names <- paste0(aux_incomplete, "_mc")
+  for (i in seq_along(aux_incomplete)) d[[mc_names[i]]] <- to_missing_category(d[[aux_incomplete[i]]])
+
+  # Column order = order used in the published analysis (BMI imputed last)
+  data_mi <- d %>%
+    mutate(Index_year = factor(Index_year)) %>%
+    select(all_of(exposures), all_of(COVARS_MODEL3), all_of(outcome_predictors),
+           Index_year, all_of(aux_complete), all_of(mc_names), BMI, all_of(unname(analysis_times)))
+
+  # Only BMI is imputed (predictive mean matching); follow-up times are carried
+  # along for the analysis model but are not used as predictors
+  method <- setNames(rep("", ncol(data_mi)), names(data_mi))
+  method["BMI"] <- "pmm"
+  predictors <- c(exposures, COVARS_MODEL3, outcome_predictors, "Index_year", aux_complete, mc_names)
+  pred_mat <- matrix(0, ncol(data_mi), ncol(data_mi), dimnames = list(names(data_mi), names(data_mi)))
+  pred_mat["BMI", predictors] <- 1
+
+  # Number of imputations: >= % incomplete cases (rounded up to 10s; minimum 20)
+  pct_incomplete <- 100 * mean(is.na(data_mi$BMI))
+  m <- as.integer(max(MI_M_MIN, ceiling(pct_incomplete / 10) * 10))
+
+  list(data = data_mi, method = method, pred_mat = pred_mat, m = m,
+       pct_incomplete = pct_incomplete, aux_complete = aux_complete,
+       aux_incomplete = aux_incomplete)
+}
+
+run_bmi_imputation <- function(data) {
+  prep <- prepare_mi_data(data)
+  cat(sprintf("BMI missing: %.1f%% -> %d imputations\n", prep$pct_incomplete, prep$m))
+  mice(prep$data, m = prep$m, method = prep$method, predictorMatrix = prep$pred_mat,
+       maxit = MI_MAXIT, donors = MI_DONORS, seed = MI_SEED, printFlag = FALSE)
+}
+
+# Pooled Model 4 HR (Rubin's rules) for each follow-up window
+run_model4_mi <- function(imp, exposure_var) {
+  map_dfr(names(FRACTURE_WINDOWS), function(outcome_name) {
+    w <- FRACTURE_WINDOWS[[outcome_name]]
+    f <- as.formula(paste0("Surv(", w$time, ", ", w$event, ") ~ ",
+                           paste(c(exposure_var, COVARS_MODEL4), collapse = " + ")))
+    fits <- lapply(seq_len(imp$m), function(i) coxph(f, data = complete(imp, i)))
+    s <- summary(pool(as.mira(fits)), conf.int = TRUE)
+    if (!all(c("conf.low", "conf.high") %in% names(s)))
+      s <- rename(s, conf.low = `2.5 %`, conf.high = `97.5 %`)
+    s <- s[s$term == exposure_var, ]
+    tibble(outcome  = outcome_name,
+           exposure = exposure_var,
+           model    = "model4_mi",
+           hr       = exp(s$estimate),
+           ci_lower = exp(s$conf.low),
+           ci_upper = exp(s$conf.high),
+           p_value  = s$p.value,
+           n        = fits[[1]]$n,
+           n_events = fits[[1]]$nevent,
+           hr_ci    = format_hr_ci(hr, ci_lower, ci_upper))
+  })
+}
+
+
+#-------------------------------------------------------------------------------
+# 7. Functions: absolute risk increase (ARI)
 #    (cause-specific Cox models, death as a competing risk, Model 3 covariates)
 #-------------------------------------------------------------------------------
 ari_windows <- tibble(
@@ -397,65 +519,50 @@ run_ari_analysis <- function(data, exposure_var = "Osteoporosis", continuous = F
       ARI_upper = ci[2, "ARI"] * ARI_PER,
       boot_failed = sum(is.na(bt[, "ARI"]))
     ) %>%
-      mutate(ari_ci = paste0(format_values(ARI), " (",
-                             format_values(ARI_lower), ", ",
-                             format_values(ARI_upper), ")"))
+      mutate(ari_ci = format_hr_ci(ARI, ARI_lower, ARI_upper))
   })
 }
 
 
 #-------------------------------------------------------------------------------
-# 7. Function: assemble summary table (incidence + hazard ratios by model
+# 8. Function: assemble summary table (incidence + hazard ratios by model
 #    + ARI per 1,000 persons, Model 3)
 #-------------------------------------------------------------------------------
 create_fracture_table <- function(cox_results, incidence_results, exposure_label,
                                   continuous = FALSE, ari_results = NULL) {
+
+  hr_models <- intersect(c("crude", "model1", "model2", "model3", "model4_mi"),
+                         unique(cox_results$model))
 
   model_n <- cox_results %>%
     group_by(model) %>% slice(1) %>% ungroup() %>%
     select(model, n) %>%
     mutate(n_label = paste0("N = ", n))
 
-  if(continuous) {
-    table_data <- incidence_results %>%
-      left_join(
-        cox_results %>%
-          select(outcome, model, hr_ci) %>%
-          pivot_wider(names_from = model, values_from = hr_ci),
-        by = "outcome"
-      ) %>%
-      mutate(
-        Events_NonEvents    = paste0(Events, " / ", Non_events),
-        person_years        = format_values(person_years),
-        incidence_per1000PY = format_values(incidence_per1000PY)
-      )
-  } else {
-    table_data <- incidence_results %>%
-      left_join(
-        cox_results %>%
-          select(outcome, model, hr_ci) %>%
-          pivot_wider(names_from = model, values_from = hr_ci),
-        by = "outcome"
-      ) %>%
-      mutate(
-        Events_NonEvents    = paste0(Events, " / ", Non_events),
-        person_years        = format_values(person_years),
-        incidence_per1000PY = format_values(incidence_per1000PY),
-        crude  = if_else(is_reference, "Ref.", crude),
-        model1 = if_else(is_reference, "Ref.", model1),
-        model2 = if_else(is_reference, "Ref.", model2),
-        model3 = if_else(is_reference, "Ref.", model3)
-      )
+  table_data <- incidence_results %>%
+    left_join(
+      cox_results %>%
+        select(outcome, model, hr_ci) %>%
+        pivot_wider(names_from = model, values_from = hr_ci),
+      by = "outcome"
+    ) %>%
+    mutate(
+      Events_NonEvents    = paste0(Events, " / ", Non_events),
+      person_years        = format_values(person_years),
+      incidence_per1000PY = format_values(incidence_per1000PY)
+    )
+  if(!continuous) {
+    table_data <- table_data %>%
+      mutate(across(all_of(hr_models), ~ if_else(is_reference, "Ref.", .x)))
   }
 
-  table_cols <- c("outcome", "Events_NonEvents", "person_years", "incidence_per1000PY",
-                  "crude", "model1", "model2", "model3")
+  table_cols <- c("outcome", "Events_NonEvents", "person_years", "incidence_per1000PY", hr_models)
 
   if(!is.null(ari_results)) {
     table_data <- table_data %>%
       left_join(ari_results %>% select(outcome, ari_ci), by = "outcome") %>%
       mutate(
-        ARI_model3 = coalesce(ari_ci, "—"),
+        ARI_model3 = coalesce(ari_ci, "NA"),   # not estimated for overall follow-up
         ARI_model3 = if(continuous) ARI_model3 else if_else(is_reference, "Ref.", ARI_model3)
       )
     table_cols <- c(table_cols, "ARI_model3")
@@ -463,16 +570,9 @@ create_fracture_table <- function(cox_results, incidence_results, exposure_label
 
   table_data <- table_data %>% select(all_of(table_cols))
 
-  n_row <- tibble(
-    outcome             = "N",
-    Events_NonEvents    = "",
-    person_years        = "",
-    incidence_per1000PY = "",
-    crude  = model_n %>% filter(model == "crude")  %>% pull(n_label) %>% first(),
-    model1 = model_n %>% filter(model == "model1") %>% pull(n_label) %>% first(),
-    model2 = model_n %>% filter(model == "model2") %>% pull(n_label) %>% first(),
-    model3 = model_n %>% filter(model == "model3") %>% pull(n_label) %>% first()
-  )
+  n_row <- tibble(outcome = "N", Events_NonEvents = "", person_years = "", incidence_per1000PY = "",
+                  !!!setNames(lapply(hr_models, function(m) model_n$n_label[model_n$model == m][1]),
+                              hr_models))
   if(!is.null(ari_results)) n_row$ARI_model3 <- ""
 
   bind_rows(n_row, table_data)
@@ -480,13 +580,15 @@ create_fracture_table <- function(cox_results, incidence_results, exposure_label
 
 
 #-------------------------------------------------------------------------------
-# 8. Run analysis
+# 9. Run analysis
 #-------------------------------------------------------------------------------
 #
 # Exposure 1: Osteoporosis (categorical)
 # Exposure 2: bmd_score_neg_01 (continuous; hazard ratio per 0.1-unit
 #             decrease in bmd_score)
 #-------------------------------------------------------------------------------
+
+## 9.1 Table 3: Crude, Models 1-3 --------------------------------------------
 results_osteoporosis <- run_fracture_analysis_comprehensive(
   data         = analytic_data,
   exposure_var = "Osteoporosis",
@@ -499,7 +601,17 @@ results_bmd <- run_fracture_analysis_comprehensive(
   continuous   = TRUE
 )
 
+## 9.2 Table 3: Model 4 (MI) -------------------------------------------------
+imp_bmi <- run_bmi_imputation(analytic_data)
 
+model4_osteoporosis <- run_model4_mi(imp_bmi, "Osteoporosis_num") %>%
+  mutate(exposure = "Osteoporosis")
+model4_bmd          <- run_model4_mi(imp_bmi, "bmd_score_neg_01")
+
+results_osteoporosis$cox_results <- bind_rows(results_osteoporosis$cox_results, model4_osteoporosis)
+results_bmd$cox_results          <- bind_rows(results_bmd$cox_results,          model4_bmd)
+
+## 9.3 Table 3: ARI (Model 3) ------------------------------------------------
 ari_osteoporosis <- run_ari_analysis(
   data         = analytic_data,
   exposure_var = "Osteoporosis",
@@ -512,6 +624,7 @@ ari_bmd <- run_ari_analysis(
   continuous   = TRUE
 )
 
+## 9.4 Table 3 ---------------------------------------------------------------
 table_osteoporosis <- create_fracture_table(
   results_osteoporosis$cox_results,
   results_osteoporosis$incidence,
@@ -527,3 +640,4 @@ table_bmd <- create_fracture_table(
   continuous     = TRUE,
   ari_results    = ari_bmd
 )
+
